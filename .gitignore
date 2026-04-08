@@ -1,0 +1,4 @@
+config.env
+contacts.txt
+__pycache__/
+*.pyc

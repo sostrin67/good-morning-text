@@ -1,0 +1,12 @@
+# One contact per line: Name,+1XXXXXXXXXX[,custom message[,suffix]]
+#
+# Column 1 (required): First name — used in the greeting
+# Column 2 (required): Phone number with country code (+1 for US)
+# Column 3 (optional): Custom message — replaces the quote entirely
+# Column 4 (optional): Suffix — added after the quote on its own line
+#
+# Examples:
+# Alice,+15555550100
+# Bob,+15555550101,,Have a great day!
+# Carol,+15555550102,Good morning Carol! I hope you have an amazing day.
+# David,+15555550103,,love you
