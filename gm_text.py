@@ -7,8 +7,21 @@ then confirms via Telegram.
 Supports two SMS providers:
   - smsgate  (Android, free) — set SMS_PROVIDER=smsgate in config.env
   - twilio   (any phone, paid) — set SMS_PROVIDER=twilio in config.env
+
+No-repeat tracking (added 2026-05-19):
+  - Curated pools (daughter openers, Susan openers, recovery verses) never send
+    the same line twice within a cycle. When a pool exhausts, a Telegram alert
+    fires, history for that pool resets, and the next pick comes from the full
+    pool again. Time to refresh the batch.
+  - The shared daily ZenQuote retries up to 5 times if the API returns one we've
+    already sent. After 5 dupes in a row, accept the latest fetch and fire an
+    alert.
+  - State lives in gm_text_state.json (gitignored).
 """
 
+import hashlib
+import json
+import random
 import sys
 import requests
 from datetime import datetime
@@ -17,7 +30,14 @@ from pathlib import Path
 SCRIPT_DIR = Path(__file__).parent
 CONFIG_FILE = SCRIPT_DIR / "config.env"
 CONTACTS_FILE = SCRIPT_DIR / "contacts.txt"
+RECOVERY_VERSES_FILE = SCRIPT_DIR / "curated_verses_recovery.json"
+SUSAN_LOVE_LINES_FILE = SCRIPT_DIR / "curated_love_lines_susan.json"
+STATE_FILE = SCRIPT_DIR / "gm_text_state.json"
 
+QUOTE_RETRY_LIMIT = 5  # how many ZenQuote fetches we'll try before accepting a repeat
+
+
+# ---------- config / contacts ----------
 
 def load_config():
     config = {}
@@ -32,35 +52,165 @@ def load_config():
 
 
 def load_contacts():
+    """Parse contacts.txt — supports up to 5 columns:
+    Name, Number, [custom_message], [suffix], [quote_source]
+    quote_source: empty/zenquotes (default) or "bible_recovery" (curated KJV verses).
+    """
     contacts = []
     with open(CONTACTS_FILE) as f:
         for line in f:
             line = line.strip()
             if not line or line.startswith("#"):
                 continue
-            parts = line.split(",", 3)
+            parts = line.split(",", 4)
             if len(parts) >= 2:
                 name = parts[0].strip()
                 number = parts[1].strip()
                 custom = parts[2].strip() if len(parts) >= 3 else None
-                suffix = parts[3].strip() if len(parts) == 4 else None
-                contacts.append((name, number, custom or None, suffix or None))
+                suffix = parts[3].strip() if len(parts) >= 4 else None
+                quote_source = parts[4].strip().lower() if len(parts) >= 5 else None
+                contacts.append((name, number, custom or None, suffix or None, quote_source or None))
     return contacts
 
 
-def fetch_quote():
-    # Fetches a random inspirational quote from ZenQuotes (free, no key required).
-    # To send something different — fun facts, jokes, affirmations, etc. — swap out
-    # this function. See the "Customize What Gets Sent" section in README.md.
-    try:
-        resp = requests.get("https://zenquotes.io/api/random", timeout=10)
-        resp.raise_for_status()
-        data = resp.json()[0]
-        return data["q"], data["a"]
-    except Exception as e:
-        print(f"Warning: quote fetch failed ({e}), using fallback")
-        return "Do what you can, with what you have, where you are.", "Theodore Roosevelt"
+# ---------- no-repeat state ----------
 
+def load_state():
+    """Load send history. Shape:
+    {
+      "openers": { "<key>": ["line1", ...] },   # exact opener string
+      "verses":  { "<key>": ["ref1", ...] },    # KJV reference
+      "quotes":  ["<hash>", ...]                # md5 of "quote|author"
+    }
+    Missing/corrupt file → return empty defaults (fail-safe so the send still runs).
+    """
+    try:
+        return json.loads(STATE_FILE.read_text())
+    except Exception:
+        return {"openers": {}, "verses": {}, "quotes": []}
+
+
+def save_state(state):
+    try:
+        STATE_FILE.write_text(json.dumps(state, indent=1, ensure_ascii=False))
+    except Exception as e:
+        print(f"Warning: could not save state ({e})")
+
+
+def pick_without_repeat(category, key, items, item_id_fn, state, config, alert_label):
+    """Pick an item from `items` whose id isn't already in state[category][key].
+    On exhaustion: fire a Telegram alert, recycle that pool's history, then pick
+    from the full pool. Updates state in place and persists it on every call.
+    """
+    bucket = state.setdefault(category, {}).setdefault(key, [])
+    used_ids = set(bucket)
+    available = [x for x in items if item_id_fn(x) not in used_ids]
+    if not available:
+        send_telegram(
+            config,
+            f"⚠️ GM Text: pool '{alert_label}' exhausted ({len(items)} items used). "
+            "Recycling history so the send doesn't fail. Time to refresh the batch.",
+        )
+        bucket.clear()
+        available = list(items)
+    pick = random.choice(available)
+    bucket.append(item_id_fn(pick))
+    save_state(state)
+    return pick
+
+
+# ---------- content fetchers ----------
+
+def fetch_quote(state, config):
+    """Daily shared ZenQuote, with retry if we've already sent the quote.
+    Up to QUOTE_RETRY_LIMIT API attempts looking for a novel quote. After that,
+    accept the latest fetch and alert. Falls back to a hardcoded line if all
+    API attempts fail (network).
+    """
+    seen = set(state.setdefault("quotes", []))
+    last = None  # tuple (quote, author, qid) of the most recent successful fetch
+    for attempt in range(QUOTE_RETRY_LIMIT):
+        try:
+            resp = requests.get("https://zenquotes.io/api/random", timeout=10)
+            resp.raise_for_status()
+            data = resp.json()[0]
+            q, a = data["q"], data["a"]
+            qid = hashlib.md5(f"{q}|{a}".encode("utf-8")).hexdigest()
+            last = (q, a, qid)
+            if qid not in seen:
+                state["quotes"].append(qid)
+                save_state(state)
+                return q, a
+            # else: dupe, retry
+        except Exception as e:
+            print(f"Warning: quote fetch attempt {attempt + 1} failed ({e})")
+
+    # Either we got QUOTE_RETRY_LIMIT dupes in a row, or all attempts errored.
+    if last is not None:
+        q, a, qid = last
+        if qid not in seen:
+            state["quotes"].append(qid)
+            save_state(state)
+        send_telegram(
+            config,
+            f"⚠️ GM Text: ZenQuote returned {QUOTE_RETRY_LIMIT} already-sent quotes in a row. "
+            "Using the latest one. Consider rotating the quote source.",
+        )
+        return q, a
+    print("Warning: all quote fetches failed, using fallback")
+    return "Do what you can, with what you have, where you are.", "Theodore Roosevelt"
+
+
+def fetch_recovery_verse(name, state, config):
+    """Pick a KJV verse without repeats. Tracked per recipient name."""
+    try:
+        data = json.loads(RECOVERY_VERSES_FILE.read_text())
+        items = data["verses"]
+        v = pick_without_repeat(
+            "verses", name.strip().lower(), items,
+            lambda x: x["ref"], state, config,
+            alert_label=f"verses/{name}",
+        )
+        return v["text"], v["ref"]
+    except Exception as e:
+        print(f"Warning: recovery verse fetch failed ({e}), using fallback")
+        return ("My grace is sufficient for thee: for my strength is made perfect in weakness.",
+                "2 Corinthians 12:9")
+
+
+def fetch_susan_love_line(state, config):
+    """Pick a Susan opener without repeats."""
+    try:
+        data = json.loads(SUSAN_LOVE_LINES_FILE.read_text())
+        items = data["lines"]
+        return pick_without_repeat(
+            "openers", "susan", items,
+            lambda x: x, state, config,
+            alert_label="openers/susan",
+        )
+    except Exception as e:
+        print(f"Warning: Susan love line fetch failed ({e}), using fallback")
+        return "Just thinking about you over here."
+
+
+def fetch_daughter_love_line(name, state, config):
+    """Pick a daughter opener without repeats. File resolved by lowercased name."""
+    key = name.strip().lower()
+    path = SCRIPT_DIR / f"curated_love_lines_{key}.json"
+    try:
+        data = json.loads(path.read_text())
+        items = data["lines"]
+        return pick_without_repeat(
+            "openers", key, items,
+            lambda x: x, state, config,
+            alert_label=f"openers/{key}",
+        )
+    except Exception as e:
+        print(f"Warning: {name} love line fetch failed ({e}), using fallback")
+        return "Thinking about you this morning."
+
+
+# ---------- senders ----------
 
 def send_sms(config, number, message):
     provider = config.get("SMS_PROVIDER", "smsgate").lower()
@@ -90,26 +240,47 @@ def send_telegram(config, message):
     if not token or token == "your_telegram_bot_token_here":
         return
     url = f"https://api.telegram.org/bot{token}/sendMessage"
-    requests.post(url, json={"chat_id": chat_id, "text": message}, timeout=10)
+    try:
+        requests.post(url, json={"chat_id": chat_id, "text": message}, timeout=10)
+    except Exception as e:
+        print(f"Warning: Telegram alert failed ({e})")
 
+
+# ---------- main ----------
 
 def main():
     config = load_config()
     contacts = load_contacts()
+    state = load_state()
 
     if not contacts:
         print("No contacts found in contacts.txt")
         sys.exit(1)
 
-    quote, author = fetch_quote()
+    # Pre-fetch the daily ZenQuote once (shared across all default-source contacts)
+    quote, author = fetch_quote(state, config)
     now = datetime.now().strftime("%I:%M %p").lstrip("0")
 
     sent = []
     failed = []
 
-    for name, number, custom, suffix in contacts:
+    for name, number, custom, suffix, quote_source in contacts:
         if custom:
             message = custom
+        elif quote_source == "bible_recovery":
+            # Per-contact recovery verse (different verse for each bible_recovery contact)
+            verse, ref = fetch_recovery_verse(name, state, config)
+            message = f"Good morning, {name}! 🌅\n\n\"{verse}\"\n— {ref}"
+            if suffix:
+                message += f"\n\n{suffix}"
+        elif quote_source == "susan_hybrid":
+            # Personal love opener + daily ZenQuote + locked Scott sign-off
+            opener = fetch_susan_love_line(state, config)
+            message = f"{opener} ☀️\n\n\"{quote}\"\n— {author}\n\nLove you. — Scott"
+        elif quote_source == "daughter_hybrid":
+            # Per-daughter love opener + daily ZenQuote + locked Scott sign-off
+            opener = fetch_daughter_love_line(name, state, config)
+            message = f"{opener} ☀️\n\n\"{quote}\"\n— {author}\n\nLove you. — Scott"
         else:
             message = f"Good morning, {name}! 🌅\n\n\"{quote}\"\n— {author}"
             if suffix:

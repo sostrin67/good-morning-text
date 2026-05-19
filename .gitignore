@@ -2,3 +2,9 @@ config.env
 contacts.txt
 __pycache__/
 *.pyc
+gm_text_state.json
+*.bak.json
+*.draft.json
+gm_text.py.bak
+curated_love_lines_*.json
+curated_verses_recovery.json
