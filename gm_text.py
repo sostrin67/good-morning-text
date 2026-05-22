@@ -31,8 +31,10 @@ SCRIPT_DIR = Path(__file__).parent
 CONFIG_FILE = SCRIPT_DIR / "config.env"
 CONTACTS_FILE = SCRIPT_DIR / "contacts.txt"
 RECOVERY_VERSES_FILE = SCRIPT_DIR / "curated_verses_recovery.json"
+TAO_POOH_FILE = SCRIPT_DIR / "curated_tao_pooh.json"
 SUSAN_LOVE_LINES_FILE = SCRIPT_DIR / "curated_love_lines_susan.json"
 STATE_FILE = SCRIPT_DIR / "gm_text_state.json"
+LAST_SEND_FILE = SCRIPT_DIR / "last_send.json"  # batch record for delivery verification
 
 QUOTE_RETRY_LIMIT = 5  # how many ZenQuote fetches we'll try before accepting a repeat
 
@@ -54,7 +56,8 @@ def load_config():
 def load_contacts():
     """Parse contacts.txt — supports up to 5 columns:
     Name, Number, [custom_message], [suffix], [quote_source]
-    quote_source: empty/zenquotes (default) or "bible_recovery" (curated KJV verses).
+    quote_source: empty/zenquotes (default), "bible_recovery" (KJV verses),
+    "tao_pooh" (Tao of Pooh quotes), "susan_hybrid", "daughter_hybrid".
     """
     contacts = []
     with open(CONTACTS_FILE) as f:
@@ -178,6 +181,23 @@ def fetch_recovery_verse(name, state, config):
                 "2 Corinthians 12:9")
 
 
+def fetch_tao_pooh_quote(name, state, config):
+    """Pick a Tao of Pooh quote without repeats. Tracked per recipient name."""
+    try:
+        data = json.loads(TAO_POOH_FILE.read_text())
+        items = data["verses"]
+        v = pick_without_repeat(
+            "tao_pooh", name.strip().lower(), items,
+            lambda x: x["ref"], state, config,
+            alert_label=f"tao_pooh/{name}",
+        )
+        return v["text"], v["ref"]
+    except Exception as e:
+        print(f"Warning: Tao of Pooh quote fetch failed ({e}), using fallback")
+        return ("Things just happen in the right way, at the right time.",
+                "The Tao of Pooh")
+
+
 def fetch_susan_love_line(state, config):
     """Pick a Susan opener without repeats."""
     try:
@@ -213,6 +233,8 @@ def fetch_daughter_love_line(name, state, config):
 # ---------- senders ----------
 
 def send_sms(config, number, message):
+    """Send one SMS. Returns the provider's message id (str) for delivery
+    tracking, or None if the provider/response doesn't expose one."""
     provider = config.get("SMS_PROVIDER", "smsgate").lower()
 
     if provider == "twilio":
@@ -224,6 +246,10 @@ def send_sms(config, number, message):
             timeout=15,
         )
         resp.raise_for_status()
+        try:
+            return resp.json().get("sid")
+        except Exception:
+            return None
     else:
         resp = requests.post(
             config["SMSGATE_URL"],
@@ -232,6 +258,10 @@ def send_sms(config, number, message):
             timeout=15,
         )
         resp.raise_for_status()
+        try:
+            return resp.json().get("id")
+        except Exception:
+            return None
 
 
 def send_telegram(config, message):
@@ -263,6 +293,7 @@ def main():
 
     sent = []
     failed = []
+    dispatched = []  # {name, number, message_id} for delivery tracking
 
     for name, number, custom, suffix, quote_source in contacts:
         if custom:
@@ -271,6 +302,12 @@ def main():
             # Per-contact recovery verse (different verse for each bible_recovery contact)
             verse, ref = fetch_recovery_verse(name, state, config)
             message = f"Good morning, {name}! 🌅\n\n\"{verse}\"\n— {ref}"
+            if suffix:
+                message += f"\n\n{suffix}"
+        elif quote_source == "tao_pooh":
+            # Per-contact Tao of Pooh quote (different quote for each tao_pooh contact)
+            verse, _ref = fetch_tao_pooh_quote(name, state, config)
+            message = f"Good morning, {name}! 🌅\n\n\"{verse}\"\n— The Tao of Pooh"
             if suffix:
                 message += f"\n\n{suffix}"
         elif quote_source == "susan_hybrid":
@@ -286,12 +323,24 @@ def main():
             if suffix:
                 message += f"\n\n{suffix}"
         try:
-            send_sms(config, number, message)
+            message_id = send_sms(config, number, message)
             print(f"✓ Sent to {name} ({number})")
             sent.append(name)
+            dispatched.append({"name": name, "number": number, "message_id": message_id})
         except Exception as e:
             print(f"✗ Failed: {name} ({number}): {e}")
             failed.append(f"{name} ({number})")
+
+    # Record this batch so check_delivery.py can verify actual delivery on the phone.
+    try:
+        LAST_SEND_FILE.write_text(json.dumps({
+            "date": datetime.now().strftime("%Y-%m-%d"),
+            "sent_at": datetime.now().isoformat(timespec="seconds"),
+            "provider": config.get("SMS_PROVIDER", "smsgate").lower(),
+            "messages": dispatched,
+        }, indent=1, ensure_ascii=False))
+    except Exception as e:
+        print(f"Warning: could not write last_send.json ({e})")
 
     total = len(contacts)
     if failed:
