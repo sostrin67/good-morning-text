@@ -32,6 +32,14 @@ import gm_text as g
 # we keep polling through the window hoping it flips to Delivered.
 TERMINAL_OK = {"Delivered"}
 TERMINAL_FAIL = {"Failed"}
+
+# States that count as a successful send at final classification. Many carriers
+# are slow to return a delivery receipt (or never send one), leaving messages
+# stuck at "Sent" forever. "Sent" means the message left the phone and was handed
+# to the carrier, so we treat it as OK and do NOT alert on it. We still alert on
+# "Failed" (real failure) and "Pending" (stuck in the phone outbox — the original
+# reason this check exists), plus unknowns / lookup errors / missing message ids.
+OK_STATES = {"Delivered", "Sent"}
 POLL_ATTEMPTS = 8        # number of status checks per run
 POLL_INTERVAL = 15       # seconds between checks (8 * 15 = up to 2 min window)
 
@@ -100,7 +108,7 @@ def main():
     delivered, problems = [], []
     for m in messages:
         st = results.get(m["message_id"], "Unknown")
-        if st in TERMINAL_OK:
+        if st in OK_STATES:
             delivered.append(m["name"])
         else:
             problems.append(f"{m['name']} ({m['number']}): {st}")
