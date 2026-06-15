@@ -8,4 +8,8 @@ gm_text_state.json
 gm_text.py.bak
 curated_love_lines_*.json
 curated_verses_recovery.json
+curated_tao_pooh.json
 last_send.json
+# dated backups (may contain contacts/personal pools — never publish)
+*.bak-*
+contacts.txt.bak*

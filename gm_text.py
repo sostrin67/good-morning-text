@@ -30,6 +30,7 @@ from pathlib import Path
 SCRIPT_DIR = Path(__file__).parent
 CONFIG_FILE = SCRIPT_DIR / "config.env"
 CONTACTS_FILE = SCRIPT_DIR / "contacts.txt"
+SHARED_QUOTES_FILE = SCRIPT_DIR / "curated_quotes_shared.json"
 RECOVERY_VERSES_FILE = SCRIPT_DIR / "curated_verses_recovery.json"
 TAO_POOH_FILE = SCRIPT_DIR / "curated_tao_pooh.json"
 SUSAN_LOVE_LINES_FILE = SCRIPT_DIR / "curated_love_lines_susan.json"
@@ -125,10 +126,43 @@ def pick_without_repeat(category, key, items, item_id_fn, state, config, alert_l
 # ---------- content fetchers ----------
 
 def fetch_quote(state, config):
-    """Daily shared ZenQuote, with retry if we've already sent the quote.
+    """Daily shared quote.
+
+    Primary source (added 2026-06-15): a large local curated bank
+    (curated_quotes_shared.json). One quote per day, no repeats until the whole
+    bank is used, then it recycles with a Telegram alert. This replaced the
+    ZenQuotes API, which recycled a small popular set and caused repeats.
+
+    Fallback: if the bank file is missing/empty/corrupt, fall back to the old
+    ZenQuotes API path so the morning send never fails.
+    """
+    try:
+        data = json.loads(SHARED_QUOTES_FILE.read_text())
+        items = data["quotes"]
+        if items:
+            q = pick_without_repeat(
+                "shared_quotes", "all", items,
+                lambda x: hashlib.md5(f"{x['q']}|{x['a']}".encode("utf-8")).hexdigest(),
+                state, config, alert_label="shared_quotes",
+            )
+            # Also record in the legacy flat "quotes" hash list so a future
+            # switch back to the API won't immediately repeat a bank quote.
+            qid = hashlib.md5(f"{q['q']}|{q['a']}".encode("utf-8")).hexdigest()
+            if qid not in state.setdefault("quotes", []):
+                state["quotes"].append(qid)
+                save_state(state)
+            return q["q"], q["a"]
+    except Exception as e:
+        print(f"Warning: shared quote bank unavailable ({e}), falling back to ZenQuotes API")
+
+    return fetch_quote_zenquotes(state, config)
+
+
+def fetch_quote_zenquotes(state, config):
+    """Legacy daily shared ZenQuote, with retry if we've already sent the quote.
     Up to QUOTE_RETRY_LIMIT API attempts looking for a novel quote. After that,
     accept the latest fetch and alert. Falls back to a hardcoded line if all
-    API attempts fail (network).
+    API attempts fail (network). Kept as a fallback for fetch_quote().
     """
     seen = set(state.setdefault("quotes", []))
     last = None  # tuple (quote, author, qid) of the most recent successful fetch
