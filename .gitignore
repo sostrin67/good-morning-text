@@ -13,3 +13,4 @@ last_send.json
 # dated backups (may contain contacts/personal pools — never publish)
 *.bak-*
 contacts.txt.bak*
+curated_psalms.json

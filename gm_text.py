@@ -33,6 +33,7 @@ CONTACTS_FILE = SCRIPT_DIR / "contacts.txt"
 SHARED_QUOTES_FILE = SCRIPT_DIR / "curated_quotes_shared.json"
 RECOVERY_VERSES_FILE = SCRIPT_DIR / "curated_verses_recovery.json"
 TAO_POOH_FILE = SCRIPT_DIR / "curated_tao_pooh.json"
+PSALMS_FILE = SCRIPT_DIR / "curated_psalms.json"
 SUSAN_LOVE_LINES_FILE = SCRIPT_DIR / "curated_love_lines_susan.json"
 STATE_FILE = SCRIPT_DIR / "gm_text_state.json"
 LAST_SEND_FILE = SCRIPT_DIR / "last_send.json"  # batch record for delivery verification
@@ -232,6 +233,24 @@ def fetch_tao_pooh_quote(name, state, config):
                 "The Tao of Pooh")
 
 
+def fetch_psalm(name, state, config):
+    """Pick a KJV Psalm passage without repeats. Tracked per recipient name.
+    Mirrors fetch_recovery_verse but reads the Psalm pool (curated_psalms.json)."""
+    try:
+        data = json.loads(PSALMS_FILE.read_text())
+        items = data["verses"]
+        v = pick_without_repeat(
+            "psalm", name.strip().lower(), items,
+            lambda x: x["ref"], state, config,
+            alert_label=f"psalm/{name}",
+        )
+        return v["text"], v["ref"]
+    except Exception as e:
+        print(f"Warning: Psalm fetch failed ({e}), using fallback")
+        return ("This is the day which the LORD hath made; we will rejoice and be glad in it.",
+                "Psalm 118:24")
+
+
 def fetch_susan_love_line(state, config):
     """Pick a Susan opener without repeats."""
     try:
@@ -342,6 +361,12 @@ def main():
             # Per-contact Tao of Pooh quote (different quote for each tao_pooh contact)
             verse, _ref = fetch_tao_pooh_quote(name, state, config)
             message = f"Good morning, {name}! 🌅\n\n\"{verse}\"\n— The Tao of Pooh"
+            if suffix:
+                message += f"\n\n{suffix}"
+        elif quote_source == "psalm":
+            # Per-contact daily Psalm (KJV) instead of the shared quote
+            verse, ref = fetch_psalm(name, state, config)
+            message = f"Good morning, {name}! 🌅\n\n\"{verse}\"\n— {ref}"
             if suffix:
                 message += f"\n\n{suffix}"
         elif quote_source == "susan_hybrid":
