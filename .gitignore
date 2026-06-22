@@ -14,3 +14,4 @@ last_send.json
 *.bak-*
 contacts.txt.bak*
 curated_psalms.json
+curated_nt.json

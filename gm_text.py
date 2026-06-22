@@ -34,6 +34,7 @@ SHARED_QUOTES_FILE = SCRIPT_DIR / "curated_quotes_shared.json"
 RECOVERY_VERSES_FILE = SCRIPT_DIR / "curated_verses_recovery.json"
 TAO_POOH_FILE = SCRIPT_DIR / "curated_tao_pooh.json"
 PSALMS_FILE = SCRIPT_DIR / "curated_psalms.json"
+NT_VERSES_FILE = SCRIPT_DIR / "curated_nt.json"
 SUSAN_LOVE_LINES_FILE = SCRIPT_DIR / "curated_love_lines_susan.json"
 STATE_FILE = SCRIPT_DIR / "gm_text_state.json"
 LAST_SEND_FILE = SCRIPT_DIR / "last_send.json"  # batch record for delivery verification
@@ -251,6 +252,25 @@ def fetch_psalm(name, state, config):
                 "Psalm 118:24")
 
 
+def fetch_nt_verse(name, state, config):
+    """Pick a New Testament KJV verse without repeats. Tracked per recipient name.
+    Mirrors fetch_recovery_verse but reads the NT-only pool (curated_nt.json) — used
+    for Vinny so his verses never overlap with Steve's daily Psalm."""
+    try:
+        data = json.loads(NT_VERSES_FILE.read_text())
+        items = data["verses"]
+        v = pick_without_repeat(
+            "nt_verses", name.strip().lower(), items,
+            lambda x: x["ref"], state, config,
+            alert_label=f"nt_verses/{name}",
+        )
+        return v["text"], v["ref"]
+    except Exception as e:
+        print(f"Warning: NT verse fetch failed ({e}), using fallback")
+        return ("I can do all things through Christ which strengtheneth me.",
+                "Philippians 4:13")
+
+
 def fetch_susan_love_line(state, config):
     """Pick a Susan opener without repeats."""
     try:
@@ -366,6 +386,12 @@ def main():
         elif quote_source == "psalm":
             # Per-contact daily Psalm (KJV) instead of the shared quote
             verse, ref = fetch_psalm(name, state, config)
+            message = f"Good morning, {name}! 🌅\n\n\"{verse}\"\n— {ref}"
+            if suffix:
+                message += f"\n\n{suffix}"
+        elif quote_source == "bible_nt":
+            # Per-contact New Testament KJV verse (Vinny — NT-only, no Psalm overlap with Steve)
+            verse, ref = fetch_nt_verse(name, state, config)
             message = f"Good morning, {name}! 🌅\n\n\"{verse}\"\n— {ref}"
             if suffix:
                 message += f"\n\n{suffix}"
